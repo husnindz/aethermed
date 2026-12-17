@@ -47,3 +47,36 @@ export async function predictCheckUp(inputData) {
 
   return await res.json();
 }
+
+export async function fetchAIRecommendations({
+  patientData,
+  predictedClassId,
+  predictedClassName,
+  probability,
+  topShapFeatures,
+  signal,
+}) {
+  const payload = {
+    patient_data: patientData,
+    predicted_class_id: predictedClassId,
+    predicted_class_name: predictedClassName,
+    probability: probability,
+    top_shap_features: topShapFeatures,
+  };
+
+  const res = await fetch(`${API_BASE}/ai-recommendations`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) {
+    const errorJson = await res.json().catch(() => ({}));
+    throw new Error(errorJson.detail || `Gagal mengambil rekomendasi AI (${res.status})`);
+  }
+
+  return await res.json();
+}

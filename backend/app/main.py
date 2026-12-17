@@ -5,8 +5,23 @@ from pathlib import Path
 from typing import Dict, Any, Optional
 
 import numpy as np
-import torch
 from fastapi import FastAPI, HTTPException, status
+
+try:
+    import torch
+    from .model import TabularConformer
+    TORCH_AVAILABLE = True
+except ImportError:
+    torch = None
+    TabularConformer = None
+    TORCH_AVAILABLE = False
+
+try:
+    import onnxruntime as ort
+    ORT_AVAILABLE = True
+except ImportError:
+    ort = None
+    ORT_AVAILABLE = False
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -17,10 +32,12 @@ from .schemas import (
     PredictionInfo,
     ExplanationInfo,
     HealthResponse,
+    AIRecommendationRequest,
+    AIRecommendationResponse,
 )
 from .preprocessing import FEATURE_ORDER, TARGET_NAMES, Preprocessor
-from .model import TabularConformer
 from .explainer import ConformerExplainer
+from .ollama_service import generate_clinical_narrative
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,73 +67,95 @@ app.add_middleware(
 
 # Global model state
 preprocessor = Preprocessor(models_dir=MODELS_DIR)
-model: Optional[TabularConformer] = None
+model: Optional[Any] = None
+onnx_session: Optional[Any] = None
 explainer: Optional[ConformerExplainer] = None
 model_mode: str = "simulation"
 
 
 def load_model_artifacts():
-    global model, explainer, model_mode
+    global model, onnx_session, explainer, model_mode
     config_path = MODELS_DIR / "config.json"
     weights_path = MODELS_DIR / "conformer_model.pth"
+    onnx_path = MODELS_DIR / "conformer_model.onnx"
+    prefer_onnx = os.getenv("USE_ONNX", "").lower() in ("1", "true", "yes")
 
-    # Default config
-    config = {
-        "num_features": len(FEATURE_ORDER),
-        "num_classes": 4,
-        "d_model": 64,
-        "num_heads": 4,
-        "num_layers": 2,
-        "ffn_dim": 128,
-        "conv_kernel_size": 3,
-        "dropout": 0.1,
-    }
+    model = None
+    onnx_session = None
+    model_mode = "simulation"
 
-    if config_path.exists():
+    # Prefer lightweight ONNX Runtime when USE_ONNX is enabled or torch is unavailable
+    if (prefer_onnx or not TORCH_AVAILABLE) and ORT_AVAILABLE and onnx_path.exists() and onnx_path.stat().st_size > 0:
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                loaded_cfg = json.load(f)
-                config.update({k: v for k, v in loaded_cfg.items() if k in config})
-        except Exception as e:
-            logger.warning("Could not parse config.json: %s", e)
-
-    # Initialize PyTorch architecture
-    conformer = TabularConformer(
-        num_features=config["num_features"],
-        num_classes=config["num_classes"],
-        d_model=config["d_model"],
-        num_heads=config["num_heads"],
-        num_layers=config["num_layers"],
-        ffn_dim=config["ffn_dim"],
-        conv_kernel_size=config["conv_kernel_size"],
-        dropout=config["dropout"],
-    )
-
-    if weights_path.exists() and weights_path.stat().st_size > 0:
-        try:
-            state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
-            conformer.load_state_dict(state_dict)
-            conformer.eval()
-            model = conformer
-            model_mode = "model"
-            logger.info("Loaded Conformer weights from %s", weights_path)
-        except Exception as e:
-            logger.warning(
-                "Could not load weights from %s: %s. Falling back to simulation mode.",
-                weights_path,
-                e,
+            sess_opts = ort.SessionOptions()
+            sess_opts.intra_op_num_threads = 1
+            sess_opts.inter_op_num_threads = 1
+            onnx_session = ort.InferenceSession(
+                str(onnx_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
             )
-            model = None
-            model_mode = "simulation"
-    else:
-        logger.info(
-            "Weights conformer_model.pth not yet found in %s. Running in calibrated simulation mode.",
-            MODELS_DIR,
-        )
-        model = None
-        model_mode = "simulation"
+            model_mode = "model"
+            logger.info("Loaded Conformer ONNX model from %s", onnx_path)
+        except Exception as e:
+            logger.warning("Could not load ONNX model from %s: %s", onnx_path, e)
+            onnx_session = None
 
-    explainer = ConformerExplainer(model=model, preprocessor=preprocessor)
+    # Fallback to PyTorch architecture when available and ONNX was not loaded
+    if onnx_session is None and TORCH_AVAILABLE:
+        config = {
+            "num_features": len(FEATURE_ORDER),
+            "num_classes": 4,
+            "d_model": 64,
+            "num_heads": 4,
+            "num_layers": 2,
+            "ffn_dim": 128,
+            "conv_kernel_size": 3,
+            "dropout": 0.1,
+        }
+
+        if config_path.exists():
+            try:
+                with open(config_path, "r", encoding="utf-8") as f:
+                    loaded_cfg = json.load(f)
+                    config.update({k: v for k, v in loaded_cfg.items() if k in config})
+            except Exception as e:
+                logger.warning("Could not parse config.json: %s", e)
+
+        conformer = TabularConformer(
+            num_features=config["num_features"],
+            num_classes=config["num_classes"],
+            d_model=config["d_model"],
+            num_heads=config["num_heads"],
+            num_layers=config["num_layers"],
+            ffn_dim=config["ffn_dim"],
+            conv_kernel_size=config["conv_kernel_size"],
+            dropout=config["dropout"],
+        )
+
+        if weights_path.exists() and weights_path.stat().st_size > 0:
+            try:
+                state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
+                conformer.load_state_dict(state_dict)
+                conformer.eval()
+                model = conformer
+                model_mode = "model"
+                logger.info("Loaded Conformer weights from %s", weights_path)
+            except Exception as e:
+                logger.warning(
+                    "Could not load weights from %s: %s. Falling back to simulation mode.",
+                    weights_path,
+                    e,
+                )
+                model = None
+                model_mode = "simulation"
+        else:
+            logger.info(
+                "Weights conformer_model.pth not yet found in %s. Running in calibrated simulation mode.",
+                MODELS_DIR,
+            )
+
+    explainer = ConformerExplainer(model=model, onnx_session=onnx_session, preprocessor=preprocessor)
 
 
 # Initialize immediately at module import
@@ -132,7 +171,7 @@ def startup_event():
 def health_check():
     return HealthResponse(
         status="healthy",
-        model_loaded=(model is not None),
+        model_loaded=(model is not None or onnx_session is not None),
         scaler_loaded=preprocessor.is_custom_scaler,
         mode=model_mode,
         feature_count=len(FEATURE_ORDER),
@@ -180,9 +219,33 @@ def simulate_inference(scaled_1d: np.ndarray) -> np.ndarray:
     # Spes. Paru-Paru: driven by high WBC, abnormal lymphocytes, low hemoglobin
     logits[3] = 0.5 + (wbc * 1.8) - (lymph * 0.8) - (hgb * 0.9) + (age * 0.4)
 
-    # Softmax
-    exp_logits = np.exp(logits - np.max(logits))
-    probs = exp_logits / np.sum(exp_logits)
+    # Softmax with clinical calibration
+    return calibrate_probabilities(logits, temperature=2.5, max_confidence=0.92)
+
+
+def calibrate_probabilities(
+    logits: np.ndarray,
+    temperature: float = 2.5,
+    max_confidence: float = 0.92,
+) -> np.ndarray:
+    """
+    Calibrate model logits via Temperature Scaling and apply a clinical confidence ceiling.
+    Medical AI best practice: Never output 100.0% certainty in clinical screening CDSS.
+    Leaves room for clinical differential diagnosis and biological variance.
+    """
+    scaled_logits = logits / max(temperature, 1e-4)
+    exp_logits = np.exp(scaled_logits - np.max(scaled_logits))
+    probs = (exp_logits / np.sum(exp_logits)).astype(np.float32)
+
+    if probs.max() > max_confidence:
+        max_idx = int(np.argmax(probs))
+        excess = probs[max_idx] - max_confidence
+        probs[max_idx] = max_confidence
+        other_indices = [i for i in range(len(probs)) if i != max_idx]
+        if other_indices:
+            probs[other_indices] += excess / len(other_indices)
+
+    probs = probs / np.sum(probs)
     return probs.astype(np.float32)
 
 
@@ -194,13 +257,19 @@ def predict(data: CheckUpInput):
         scaled_numpy = preprocessor.transform(raw_numpy)
         scaled_1d = scaled_numpy.flatten()
 
-        # 2. Inference
-        if model is not None:
+        # 2. Inference with Temperature Calibration & Clinical Safety Ceiling
+        if onnx_session is not None:
+            input_name = onnx_session.get_inputs()[0].name
+            raw_logits = onnx_session.run(
+                None, {input_name: scaled_numpy.astype(np.float32)}
+            )[0][0]
+            probs = calibrate_probabilities(raw_logits, temperature=2.5, max_confidence=0.92)
+        elif model is not None and TORCH_AVAILABLE:
             model.eval()
             with torch.no_grad():
                 tensor_input = torch.tensor(scaled_numpy, dtype=torch.float32)
-                logits = model(tensor_input)
-                probs = torch.softmax(logits, dim=1).cpu().numpy()[0]
+                raw_logits = model(tensor_input).cpu().numpy()[0]
+                probs = calibrate_probabilities(raw_logits, temperature=2.5, max_confidence=0.92)
         else:
             probs = simulate_inference(scaled_1d)
 
@@ -241,6 +310,29 @@ def predict(data: CheckUpInput):
         )
 
 
+@app.post("/ai-recommendations", response_model=AIRecommendationResponse)
+def get_ai_recommendations(req: AIRecommendationRequest):
+    """
+    Generate dynamic medical clinical narrative & recommendations using Ollama (MedGemma / Llama).
+    Called by frontend after Conformer prediction and SHAP analysis are displayed.
+    """
+    try:
+        result = generate_clinical_narrative(
+            patient_data=req.patient_data,
+            predicted_class_id=req.predicted_class_id,
+            predicted_class_name=req.predicted_class_name,
+            probability=req.probability,
+            top_shap_features=req.top_shap_features,
+        )
+        return AIRecommendationResponse(**result)
+    except Exception as e:
+        logger.exception("AI recommendation generation failed: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"AI Recommendation error: {str(e)}",
+        )
+
+
 # Serve built frontend for single-container deployment (Hugging Face Spaces)
 if FRONTEND_DIST.exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
@@ -248,7 +340,13 @@ if FRONTEND_DIST.exists():
     @app.get("/{full_path:path}")
     async def serve_frontend(full_path: str):
         # Ignore api endpoints
-        if full_path.startswith("predict") or full_path.startswith("health") or full_path.startswith("docs") or full_path.startswith("openapi.json"):
+        if (
+            full_path.startswith("predict")
+            or full_path.startswith("ai-recommendations")
+            or full_path.startswith("health")
+            or full_path.startswith("docs")
+            or full_path.startswith("openapi.json")
+        ):
             raise HTTPException(status_code=404, detail="Not Found")
         
         file_path = FRONTEND_DIST / full_path

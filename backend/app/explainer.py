@@ -1,7 +1,13 @@
 import logging
-from typing import List, Dict, Any, Callable
+from typing import List, Dict, Any, Optional
 import numpy as np
-import torch
+
+try:
+    import torch
+    TORCH_AVAILABLE = True
+except ImportError:
+    torch = None
+    TORCH_AVAILABLE = False
 
 from .preprocessing import FEATURE_ORDER, TARGET_NAMES, DEFAULT_MEANS, DEFAULT_STDS
 from .schemas import FeatureContribution
@@ -10,16 +16,23 @@ logger = logging.getLogger(__name__)
 
 
 class ConformerExplainer:
-    def __init__(self, model=None, preprocessor=None, device="cpu"):
+    def __init__(self, model=None, preprocessor=None, device="cpu", onnx_session=None):
         self.model = model
+        self.onnx_session = onnx_session
+        self._onnx_input_name: Optional[str] = (
+            onnx_session.get_inputs()[0].name if onnx_session is not None else None
+        )
         self.preprocessor = preprocessor
-        self.device = torch.device(device if torch.cuda.is_available() and device != "cpu" else "cpu")
+        if TORCH_AVAILABLE:
+            self.device = torch.device(device if torch.cuda.is_available() and device != "cpu" else "cpu")
+        else:
+            self.device = "cpu"
         self.explainer = None
         self._init_shap()
 
     def _init_shap(self):
-        """Initialize SHAP permutation explainer if PyTorch model is loaded."""
-        if self.model is None:
+        """Initialize SHAP permutation explainer if PyTorch or ONNX model is loaded."""
+        if self.model is None and self.onnx_session is None:
             return
 
         try:
@@ -35,22 +48,31 @@ class ConformerExplainer:
                 self.predict_proba_numpy,
                 masker,
                 algorithm="permutation",
+                seed=42,
             )
-            logger.info("SHAP PermutationExplainer successfully initialized.")
+            logger.info("SHAP PermutationExplainer successfully initialized (algorithm=permutation, seed=42, default max_evals=270).")
         except Exception as e:
             logger.warning("Could not initialize SHAP explainer: %s. Using perturbation fallback.", e)
             self.explainer = None
 
     def predict_proba_numpy(self, X_numpy: np.ndarray) -> np.ndarray:
         """Helper for SHAP explainer to get probabilities from numpy input."""
-        if self.model is None:
+        if self.onnx_session is not None:
+            logits = self.onnx_session.run(
+                None, {self._onnx_input_name: X_numpy.astype(np.float32)}
+            )[0]
+            scaled = logits / 2.5
+            exp_logits = np.exp(scaled - np.max(scaled, axis=1, keepdims=True))
+            return (exp_logits / np.sum(exp_logits, axis=1, keepdims=True)).astype(np.float32)
+
+        if self.model is None or not TORCH_AVAILABLE:
             return np.ones((len(X_numpy), 4)) / 4.0
 
         self.model.eval()
         X_tensor = torch.tensor(X_numpy, dtype=torch.float32, device=self.device)
         with torch.no_grad():
             logits = self.model(X_tensor)
-            probs = torch.softmax(logits, dim=1)
+            probs = torch.softmax(logits / 2.5, dim=1)
         return probs.detach().cpu().numpy()
 
     def explain_sample(
@@ -63,18 +85,18 @@ class ConformerExplainer:
         """
         Compute local SHAP explanation for the single submitted sample.
         Returns sorted list of FeatureContribution (highest absolute SHAP first).
+        Uses max_evals=270 (10 evaluations per feature permutation cycle: 10 * (2 * 13 + 1) = 270).
         """
         raw_1d = raw_features.flatten()
         scaled_1d = scaled_features.flatten()
 
         shap_values_for_class = None
 
-        # 1. Attempt SHAP explainer if available
+        # 1. Attempt SHAP explainer if available (aligned with SHAP_XAI_conformer_v2 max_evals=270)
         if self.explainer is not None:
             try:
-                # max_evals = 2 * len(FEATURE_ORDER) + 1 = 27
                 sample_2d = scaled_1d.reshape(1, -1)
-                shap_result = self.explainer(sample_2d, max_evals=2 * len(FEATURE_ORDER) + 1)
+                shap_result = self.explainer(sample_2d, max_evals=270)
                 shap_arr = np.asarray(shap_result.values)
 
                 if shap_arr.ndim == 3:
@@ -89,7 +111,7 @@ class ConformerExplainer:
                 shap_values_for_class = None
 
         # 2. Perturbation attribution fallback if model exists without SHAP explainer
-        if shap_values_for_class is None and self.model is not None:
+        if shap_values_for_class is None and (self.model is not None or self.onnx_session is not None):
             shap_values_for_class = self._perturbation_attribution(scaled_1d, predicted_class)
 
         # 3. Calibrated simulation attribution fallback if model is pending

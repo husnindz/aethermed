@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, field_validator
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 
 
 class CheckUpInput(BaseModel):
@@ -78,3 +78,23 @@ class HealthResponse(BaseModel):
     mode: str
     feature_count: int
     canonical_features: List[str]
+
+
+class RecommendationItem(BaseModel):
+    label: str
+    text: str
+
+
+class AIRecommendationRequest(BaseModel):
+    patient_data: Dict[str, float]
+    predicted_class_id: int
+    predicted_class_name: str
+    probability: float
+    top_shap_features: List[Dict[str, Any]]
+
+
+class AIRecommendationResponse(BaseModel):
+    status: str
+    engine: str
+    ai_summary: str
+    recommendations: List[RecommendationItem]

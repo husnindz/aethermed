@@ -224,8 +224,8 @@ export default function App() {
                 predictedClassName={result.prediction.class_name}
               />
 
-              {/* Box 4: AI Summary & Actionable Recommendations (Mirai Style) */}
-              <RecommendationBoxes result={result} />
+              {/* Box 4: AI Summary & Actionable Recommendations (Mirai Style + Ollama XAI) */}
+              <RecommendationBoxes result={result} formData={formData} />
 
               {/* Box 5: Medical Disclaimer (Mirai Dark-Teal Style) */}
               <Disclaimer />
